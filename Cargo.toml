@@ -1,0 +1,15 @@
+[package]
+name = "whatup"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6.10", features = ["derive"] }
+env_logger = "0.11.12"
+flate2 = "1.1.11"
+libc = "0.2.191"
+qrcode = { version = "0.15.0", default-features = false }
+rusqlite = "0.43.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
+whatsapp-rust = "=0.8.0"
