@@ -26,6 +26,12 @@ curl -fsSL https://raw.githubusercontent.com/paddo/whatup/main/install.sh | sh
 
 The script downloads the latest release binary to `~/.local/bin/whatup`. Read [install.sh](install.sh) first if you prefer.
 
+To build from source with a Rust toolchain instead:
+
+```sh
+cargo install whatup
+```
+
 ## Use
 
 ```sh
