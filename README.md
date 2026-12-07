@@ -43,6 +43,8 @@ whatup read "Alice Example"      # show the last messages of a chat
 whatup read me                   # show your notes to yourself
 whatup send "Alice Example" "On my way"
 whatup send "Alice Example" "The report" --file report.pdf
+whatup download "Alice Example"  # save the newest file of a chat to the current directory
+whatup download "Alice Example" report --dir ~/Downloads
 ```
 
 `chats` and `read` take `-n <count>`. Run `whatup <command> --help` for the details.
@@ -53,7 +55,13 @@ Scan the QR code from WhatsApp on your phone: Linked Devices, then Link a Device
 
 ### Read
 
-`chats` and `read` use the local store and do not connect. They show only what `link`, `sync` and `send` stored. Run `whatup sync` first when new messages matter. Media shows as a placeholder such as `<image>`. `whatup` does not download media.
+`chats` and `read` use the local store and do not connect. They show only what `link`, `sync` and `send` stored. Run `whatup sync` first when new messages matter. Media shows as a placeholder such as `<image>`.
+
+### Download
+
+A download connects, saves one document or picture, and disconnects. Without a name it takes the newest file of the chat. With a name it takes the newest document whose name contains that text. A download uses the local store, so run `whatup sync` first when a new file matters. It does not replace a file that exists. The limit is 100 MB.
+
+`whatup` can download only a file that arrived after this command was installed, because earlier versions did not store the keys. WhatsApp removes old files from its servers, so an old file can fail. View-once pictures, files that you sent, and other media types are not stored.
 
 ### Send
 

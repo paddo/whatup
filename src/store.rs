@@ -18,6 +18,17 @@ pub struct Row {
     pub text: String,
 }
 
+/// What a download needs from a message that carried a file. The kind is "document" or "image".
+pub struct FileRef {
+    pub name: String,
+    pub kind: String,
+    pub path: String,
+    pub key: Vec<u8>,
+    pub sha: Vec<u8>,
+    pub enc_sha: Vec<u8>,
+    pub length: u64,
+}
+
 /// Rank 2 is a saved contact name or group subject. Rank 1 is a push name, which the sender chooses.
 pub const CONTACT: i64 = 2;
 pub const PUSH: i64 = 1;
@@ -36,6 +47,11 @@ impl Store {
                  PRIMARY KEY(chat, sender, id));
              CREATE TABLE IF NOT EXISTS names(jid TEXT PRIMARY KEY, name TEXT NOT NULL, rank INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS aliases(lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS files(
+                 chat TEXT NOT NULL, sender TEXT NOT NULL, id TEXT NOT NULL,
+                 name TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+                 key BLOB NOT NULL, sha BLOB NOT NULL, enc_sha BLOB NOT NULL, length INTEGER NOT NULL,
+                 PRIMARY KEY(chat, sender, id));
              CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);",
         )?;
         Ok(Self { db, added: Cell::new(0) })
@@ -60,6 +76,10 @@ impl Store {
         self.db.execute("DELETE FROM messages WHERE chat = ?1", [lid])?;
         self.db.execute("UPDATE OR IGNORE messages SET sender = ?2 WHERE sender = ?1", [lid, pn])?;
         self.db.execute("DELETE FROM messages WHERE sender = ?1", [lid])?;
+        self.db.execute("UPDATE OR IGNORE files SET chat = ?2 WHERE chat = ?1", [lid, pn])?;
+        self.db.execute("DELETE FROM files WHERE chat = ?1", [lid])?;
+        self.db.execute("UPDATE OR IGNORE files SET sender = ?2 WHERE sender = ?1", [lid, pn])?;
+        self.db.execute("DELETE FROM files WHERE sender = ?1", [lid])?;
         self.db.execute(
             "INSERT INTO names(jid, name, rank) SELECT ?2, name, rank FROM names WHERE jid = ?1
              ON CONFLICT(jid) DO UPDATE SET name = excluded.name, rank = excluded.rank WHERE excluded.rank > rank",
@@ -92,6 +112,45 @@ impl Store {
         )?;
         self.added.set(self.added.get() + n);
         Ok(())
+    }
+
+    /// The file of one message. The arguments are those of [Self::message] for that message.
+    pub fn file(&self, chat: &str, id: &str, sender: &str, from_me: bool, f: &FileRef) -> Result<()> {
+        let sender = if from_me { ME.to_string() } else { self.canon(sender)? };
+        self.db.execute(
+            "INSERT OR IGNORE INTO files(chat, sender, id, name, kind, path, key, sha, enc_sha, length)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![self.canon(chat)?, sender, id, f.name, f.kind, f.path, f.key, f.sha, f.enc_sha, f.length as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The newest file of a chat. With a name, the newest document whose name contains it.
+    /// A picture has no name of its own, so a name never selects one.
+    pub fn newest_file(&self, chat: &str, name: Option<&str>) -> Result<Option<FileRef>> {
+        let found = self.db.query_row(
+            "SELECT f.name, f.kind, f.path, f.key, f.sha, f.enc_sha, f.length
+             FROM messages m JOIN files f ON f.chat = m.chat AND f.sender = m.sender AND f.id = m.id
+             WHERE m.chat = ?1 AND (?2 IS NULL OR (f.kind = 'document' AND instr(lower(f.name), lower(?2)) > 0))
+             ORDER BY m.ts DESC, m.rowid DESC LIMIT 1",
+            params![chat, name],
+            |r| {
+                Ok(FileRef {
+                    name: r.get(0)?,
+                    kind: r.get(1)?,
+                    path: r.get(2)?,
+                    key: r.get(3)?,
+                    sha: r.get(4)?,
+                    enc_sha: r.get(5)?,
+                    length: r.get::<_, i64>(6)? as u64,
+                })
+            },
+        );
+        match found {
+            Ok(f) => Ok(Some(f)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn batch(&self, work: impl FnOnce() -> Result<()>) -> Result<()> {

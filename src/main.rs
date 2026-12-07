@@ -17,7 +17,7 @@ use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 use whatsapp_rust::{HistorySyncCaptureHook, HookResult, InboundDurabilityHook};
 
-use store::{CONTACT, PUSH, Store};
+use store::{CONTACT, FileRef, PUSH, Store};
 
 #[derive(Parser)]
 #[command(version, about = "WhatsApp from the command line, as yourself (unofficial client)")]
@@ -46,6 +46,14 @@ enum Cmd {
         chat: String,
         #[arg(short = 'n', default_value_t = 20)]
         count: u32,
+    },
+    /// Save the newest file of a chat (a document or a picture) to a directory
+    Download {
+        chat: String,
+        /// Part of the file name. Without it, the newest file of the chat
+        name: Option<String>,
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
     },
     /// Send a text message or a file. The chat is a saved name, a number that starts with "+", an address, or "me"
     Send {
@@ -145,6 +153,34 @@ fn body(message: &wa::Message) -> Option<String> {
     }
 }
 
+/// A view-once picture is not kept: a download would make it permanent.
+fn file_ref(message: &wa::Message, id: &str) -> Option<FileRef> {
+    use whatsapp_rust::wacore::download::Downloadable;
+    let base = message.get_base_message();
+    let (kind, name, media): (&str, String, &dyn Downloadable) = if let Some(d) = base.document_message.as_option() {
+        ("document", d.file_name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(id).to_string(), d)
+    } else {
+        let i = base.image_message.as_option()?;
+        let wrapped = message.view_once_message.as_option().is_some()
+            || message.view_once_message_v2.as_option().is_some()
+            || message.view_once_message_v2_extension.as_option().is_some();
+        if wrapped || i.view_once == Some(true) {
+            return None;
+        }
+        let ext: String = i.mimetype.as_deref().and_then(|m| m.split('/').nth(1)).unwrap_or("jpg").chars().take_while(char::is_ascii_alphanumeric).collect();
+        ("image", format!("{id}.{ext}"), i)
+    };
+    Some(FileRef {
+        name,
+        kind: kind.to_string(),
+        path: media.direct_path()?.to_string(),
+        key: media.media_key()?.to_vec(),
+        sha: media.file_sha256()?.to_vec(),
+        enc_sha: media.file_enc_sha256()?.to_vec(),
+        length: media.file_length()?,
+    })
+}
+
 /// Status updates, broadcast lists and channels are not chats.
 fn skip(chat: &str) -> bool {
     chat.ends_with("@broadcast") || chat.ends_with("@newsletter")
@@ -173,6 +209,9 @@ fn save_live(store: &Store, m: &InboundMessage) -> Result<()> {
     }
     if let Some(text) = body(&m.message) {
         store.message(&chat, m.info.id.as_ref(), &sender, src.is_from_me, m.info.timestamp.as_secs(), &text)?;
+    }
+    if let Some(f) = file_ref(&m.message, m.info.id.as_ref()) {
+        store.file(&chat, m.info.id.as_ref(), &sender, src.is_from_me, &f)?;
     }
     Ok(())
 }
@@ -238,6 +277,9 @@ fn save_history(store: &Store, h: &wa::HistorySync) -> Result<()> {
                 store.name(&sender, name, PUSH)?;
             }
             store.message(&chat, id, &sender, from_me, w.message_timestamp.unwrap_or(0) as i64, &text)?;
+            if let Some(f) = file_ref(msg, id) {
+                store.file(&chat, id, &sender, from_me, &f)?;
+            }
         }
     }
     Ok(())
@@ -761,6 +803,75 @@ async fn send(store: &Shared, chat: &str, text: Option<&str>, file: Option<&Path
     Ok(())
 }
 
+fn chat_jid(store: &Store, dir: &Path, chat: &str) -> Result<String> {
+    if chat.trim().eq_ignore_ascii_case("me") {
+        std::fs::read_to_string(dir.join("linked")).ok().filter(|s| !s.is_empty()).context("this computer is not linked.")
+    } else {
+        store.resolve(chat, false)
+    }
+}
+
+async fn download(store: &Shared, chat: &str, name: Option<&str>, to: &Path) -> Result<()> {
+    use whatsapp_rust::download::{DownloadLimits, DownloadParams};
+    use whatsapp_rust::wacore::download::MediaType;
+    // The same limit as a send. The download is held in memory.
+    const MAX: u64 = 100 * 1024 * 1024;
+    if !to.is_dir() {
+        bail!("{} is not a directory.", to.display());
+    }
+    let (file, label) = {
+        let store = store.lock().unwrap();
+        let jid = chat_jid(&store, &data_dir()?, chat)?;
+        let file = store.newest_file(&jid, name)?.context("no stored file matches. whatup can download only a file that arrived after this command was added.")?;
+        (file, line(&store.label(&jid)?))
+    };
+    if file.length > MAX {
+        bail!("the file is larger than 100 MB.");
+    }
+    // The sender chooses the file name. It must stay on one line and in the directory, must not be hidden, and must fit the file system.
+    let safe = line(&file.name).replace(['/', '\\', ':'], "_");
+    let safe = safe.trim().trim_start_matches('.');
+    let mut end = safe.len().min(200);
+    while !safe.is_char_boundary(end) {
+        end -= 1;
+    }
+    let target = to.join(if end == 0 { "file" } else { &safe[..end] });
+    if target.exists() {
+        bail!("{} exists already.", target.display());
+    }
+    let kind = if file.kind == "image" { MediaType::Image } else { MediaType::Document };
+    let params = DownloadParams::encrypted(file.path, &file.key, &file.sha, &file.enc_sha, file.length, kind)
+        .map_err(|e| anyhow!("the stored file data is not valid: {e:?}"))?;
+    let Session { handle, mut rx, _lock, .. } = online(store).await?;
+    let client = handle.client();
+    let fatal = async {
+        loop {
+            match rx.recv().await {
+                Some(Sig::Fatal(m)) => return m,
+                Some(_) => {}
+                None => return "the connection closed".to_string(),
+            }
+        }
+    };
+    // The library sets no time limit on a download.
+    let got = tokio::select! {
+        r = timeout(Duration::from_secs(600), client.download(&params, DownloadLimits::default())) => Ok(r),
+        m = fatal => Err(m),
+    };
+    finish(handle, store, true).await;
+    let bytes = got
+        .map_err(|m| anyhow!(m))?
+        .map_err(|_| anyhow!("the download took more than 10 minutes."))?
+        .map_err(|e| anyhow!("the download failed: {e:?}. WhatsApp removes old files from its servers."))?;
+    let mut out = File::create_new(&target).with_context(|| format!("cannot create {}", target.display()))?;
+    if let Err(e) = std::io::Write::write_all(&mut out, &bytes) {
+        let _ = std::fs::remove_file(&target);
+        return Err(e).with_context(|| format!("cannot write {}", target.display()));
+    }
+    println!("Saved {} from {label}.", target.display());
+    Ok(())
+}
+
 async fn run(cli: Cli) -> Result<()> {
     let dir = data_dir()?;
     let store: Shared = Arc::new(Mutex::new(Store::open(&dir.join("messages.db"))?));
@@ -778,16 +889,13 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Read { chat, count } => {
             let store = store.lock().unwrap();
-            let jid = if chat.trim().eq_ignore_ascii_case("me") {
-                std::fs::read_to_string(dir.join("linked")).ok().filter(|s| !s.is_empty()).context("this computer is not linked.")?
-            } else {
-                store.resolve(&chat, false)?
-            };
+            let jid = chat_jid(&store, &dir, &chat)?;
             println!("{}", line(&store.label(&jid)?));
             for row in store.read(&jid, count)? {
                 println!("{}  {}: {}", row.when, line(&row.sender), block(&row.text));
             }
         }
+        Cmd::Download { chat, name, dir } => download(&store, &chat, name.as_deref(), &dir).await?,
         Cmd::Send { chat, text, file } => send(&store, &chat, text.as_deref(), file.as_deref()).await?,
     }
     Ok(())
@@ -826,6 +934,61 @@ mod tests {
         let mut m = wa::HistorySyncMsg::default();
         m.message = MessageField::some(w);
         m
+    }
+
+    fn document(name: &str) -> wa::Message {
+        let mut doc = wa::message::DocumentMessage::default();
+        doc.file_name = Some(name.into());
+        doc.direct_path = Some(format!("/v/{name}"));
+        doc.media_key = Some(vec![1; 32]);
+        doc.file_sha256 = Some(vec![2; 32]);
+        doc.file_enc_sha256 = Some(vec![3; 32]);
+        doc.file_length = Some(9);
+        let mut m = wa::Message::default();
+        m.document_message = MessageField::some(doc);
+        m
+    }
+
+    #[test]
+    fn newest_file_of_a_chat() {
+        let s = store();
+        let (a, b) = ("61400000001@s.whatsapp.net", "61400000002@s.whatsapp.net");
+        s.message(a, "x", a, false, 1, "<document> deal.pdf").unwrap();
+        s.file(a, "x", a, false, &file_ref(&document("deal.pdf"), "x").unwrap()).unwrap();
+        // Another sender chooses the same message id in another chat.
+        s.message(b, "x", b, false, 2, "<document> other.pdf").unwrap();
+        s.file(b, "x", b, false, &file_ref(&document("other.pdf"), "x").unwrap()).unwrap();
+        assert!(file_ref(&wa::Message::text("hi"), "y").is_none());
+        assert_eq!(file_ref(&document(" "), "y").unwrap().name, "y");
+        assert_eq!(s.newest_file(a, Some("DEAL")).unwrap().unwrap().path, "/v/deal.pdf");
+        assert_eq!(s.newest_file(a, None).unwrap().unwrap().path, "/v/deal.pdf");
+        assert_eq!(s.newest_file(b, None).unwrap().unwrap().path, "/v/other.pdf");
+        assert!(s.newest_file(a, Some("other")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_file_follows_its_chat_to_the_phone_number() {
+        let s = store();
+        s.message("111@lid", "x", "111@lid", false, 1, "<document> deal.pdf").unwrap();
+        s.file("111@lid", "x", "111@lid", false, &file_ref(&document("deal.pdf"), "x").unwrap()).unwrap();
+        s.alias("111@lid", "61400000001@s.whatsapp.net").unwrap();
+        assert!(s.newest_file("61400000001@s.whatsapp.net", None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_view_once_picture_is_not_kept() {
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/v/p".into());
+        image.media_key = Some(vec![1; 32]);
+        image.file_sha256 = Some(vec![2; 32]);
+        image.file_enc_sha256 = Some(vec![3; 32]);
+        image.file_length = Some(9);
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(image.clone());
+        assert_eq!(file_ref(&m, "p").unwrap().name, "p.jpg");
+        image.view_once = Some(true);
+        m.image_message = MessageField::some(image);
+        assert!(file_ref(&m, "p").is_none());
     }
 
     fn chat(s: &Store, jid: &str, name: &str, rank: i64) {
