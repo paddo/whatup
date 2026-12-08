@@ -55,11 +55,11 @@ Scan the QR code from WhatsApp on your phone: Linked Devices, then Link a Device
 
 ### Read
 
-`chats` and `read` use the local store and do not connect. They show only what `link`, `sync` and `send` stored. Run `whatup sync` first when new messages matter. Media shows as a placeholder such as `<image>`.
+`chats` and `read` use the local store and do not connect. They show only what `link`, `sync` and `send` stored. Run `whatup sync` first when new messages matter. Media shows as a placeholder such as `<image>`. A picture that `whatup` can download shows its file name too.
 
 ### Download
 
-A download connects, saves one document or picture, and disconnects. Without a name it takes the newest file of the chat. With a name it takes the newest document whose name contains that text. A download uses the local store, so run `whatup sync` first when a new file matters. It does not replace a file that exists. The limit is 100 MB.
+A download connects, saves one document or picture, and disconnects. Without a name it takes the newest file of the chat. With a name it takes the newest document whose name contains that text, or the picture with exactly that file name. `whatup read` shows the file name of each stored picture after `<image>`. A download uses the local store, so run `whatup sync` first when a new file matters. It does not replace a file that exists. The limit is 100 MB.
 
 `whatup` can download only a file that arrived after this command was installed, because earlier versions did not store the keys. WhatsApp removes old files from its servers, so an old file can fail. View-once pictures, files that you sent, and other media types are not stored.
 

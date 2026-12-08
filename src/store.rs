@@ -126,13 +126,14 @@ impl Store {
     }
 
     /// The newest file of a chat. With a name, the newest document whose name contains it.
-    /// A picture has no name of its own, so a name never selects one.
+    /// A picture has no name of its own, so only its whole file name selects it. A whole name
+    /// wins over a newer document that only contains it.
     pub fn newest_file(&self, chat: &str, name: Option<&str>) -> Result<Option<FileRef>> {
         let found = self.db.query_row(
             "SELECT f.name, f.kind, f.path, f.key, f.sha, f.enc_sha, f.length
              FROM messages m JOIN files f ON f.chat = m.chat AND f.sender = m.sender AND f.id = m.id
-             WHERE m.chat = ?1 AND (?2 IS NULL OR (f.kind = 'document' AND instr(lower(f.name), lower(?2)) > 0))
-             ORDER BY m.ts DESC, m.rowid DESC LIMIT 1",
+             WHERE m.chat = ?1 AND (?2 IS NULL OR (f.kind = 'document' AND instr(lower(f.name), lower(?2)) > 0) OR lower(f.name) = lower(?2))
+             ORDER BY (?2 IS NOT NULL AND lower(f.name) = lower(?2)) DESC, m.ts DESC, m.rowid DESC LIMIT 1",
             params![chat, name],
             |r| {
                 Ok(FileRef {
@@ -182,8 +183,10 @@ impl Store {
     pub fn read(&self, chat: &str, limit: u32) -> Result<Vec<Row>> {
         let mut q = self.db.prepare(
             "SELECT datetime(m.ts, 'unixepoch', 'localtime'),
-                    CASE WHEN m.from_me THEN 'me' ELSE coalesce(n.name, m.sender) END, m.text
+                    CASE WHEN m.from_me THEN 'me' ELSE coalesce(n.name, m.sender) END,
+                    CASE WHEN f.kind = 'image' THEN '<image> ' || f.name || substr(m.text, 8) ELSE m.text END
              FROM messages m LEFT JOIN names n ON n.jid = m.sender
+             LEFT JOIN files f ON f.chat = m.chat AND f.sender = m.sender AND f.id = m.id
              WHERE m.chat = ?1 ORDER BY m.ts DESC, m.rowid DESC LIMIT ?2",
         )?;
         let rows = q.query_map(params![chat, limit], |r| Ok(Row { when: r.get(0)?, sender: r.get(1)?, text: r.get(2)? }))?;
