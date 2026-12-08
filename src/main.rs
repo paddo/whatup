@@ -50,7 +50,7 @@ enum Cmd {
     /// Save the newest file of a chat (a document or a picture) to a directory
     Download {
         chat: String,
-        /// Part of the file name. Without it, the newest file of the chat
+        /// Part of a document's name, or a picture's whole file name as `read` shows it. Without it, the newest file
         name: Option<String>,
         #[arg(long, default_value = ".")]
         dir: PathBuf,
@@ -973,6 +973,30 @@ mod tests {
         s.file("111@lid", "x", "111@lid", false, &file_ref(&document("deal.pdf"), "x").unwrap()).unwrap();
         s.alias("111@lid", "61400000001@s.whatsapp.net").unwrap();
         assert!(s.newest_file("61400000001@s.whatsapp.net", None).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_whole_name_selects_a_picture() {
+        let s = store();
+        let jid = "61400000001@s.whatsapp.net";
+        let mut image = wa::message::ImageMessage::default();
+        image.direct_path = Some("/v/p".into());
+        image.media_key = Some(vec![1; 32]);
+        image.file_sha256 = Some(vec![2; 32]);
+        image.file_enc_sha256 = Some(vec![3; 32]);
+        image.file_length = Some(9);
+        let mut m = wa::Message::default();
+        m.image_message = MessageField::some(image);
+        s.message(jid, "3EB0AA", jid, false, 1, "<image> look").unwrap();
+        s.file(jid, "3EB0AA", jid, false, &file_ref(&m, "3EB0AA").unwrap()).unwrap();
+        s.message(jid, "d", jid, false, 2, "<document> 3EB0AA.jpg.pdf").unwrap();
+        s.file(jid, "d", jid, false, &file_ref(&document("3EB0AA.jpg.pdf"), "d").unwrap()).unwrap();
+        assert_eq!(s.newest_file(jid, Some("3eb0aa.JPG")).unwrap().unwrap().path, "/v/p");
+        assert_eq!(s.newest_file(jid, Some("3EB0")).unwrap().unwrap().kind, "document");
+        assert_eq!(s.newest_file(jid, None).unwrap().unwrap().kind, "document");
+        s.message(jid, "p2", jid, false, 3, "<image>").unwrap();
+        assert_eq!(s.read(jid, 3).unwrap()[0].text, "<image> 3EB0AA.jpg look");
+        assert_eq!(s.read(jid, 3).unwrap()[2].text, "<image>");
     }
 
     #[test]
